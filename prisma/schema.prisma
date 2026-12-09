@@ -1,0 +1,553 @@
+// All money and gold values are BigInt counts of the smallest unit:
+//   NPR = paisa (x100) | gold = 1e-12 gram | price per gram = 1e-4 NPR | fee rate = parts per million
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────────────────── Enums ─────────────────────────
+
+enum UserRole {
+  CUSTOMER
+  ADMIN
+  SUPER_ADMIN
+}
+
+enum UserStatus {
+  PENDING_VERIFICATION
+  ACTIVE
+  SUSPENDED
+}
+
+enum KycStatus {
+  NOT_SUBMITTED
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum LedgerCurrency {
+  NPR
+  GOLD
+}
+
+enum LedgerDirection {
+  DEBIT
+  CREDIT
+}
+
+enum LedgerAccountType {
+  ASSET
+  LIABILITY
+  REVENUE
+  EXPENSE
+}
+
+enum QuoteSide {
+  BUY
+  SELL
+}
+
+enum QuoteMode {
+  MONEY
+  GRAMS
+}
+
+enum BuyOrderStatus {
+  PENDING_PAYMENT
+  COMPLETED
+  FAILED
+  EXPIRED
+  REFUND_REQUIRED
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+  EXPIRED
+}
+
+enum TransactionType {
+  BUY
+  SELL
+  REDEEM
+}
+
+enum RedemptionStatus {
+  PENDING
+  APPROVED
+  COMPLETED
+  REJECTED
+  CANCELLED
+}
+
+enum RedemptionMethod {
+  PICKUP
+  DELIVERY
+}
+
+enum WithdrawalStatus {
+  PENDING
+  PAID
+}
+
+// ───────────────────────── Identity ─────────────────────────
+
+model User {
+  id                  String     @id @default(uuid())
+  email               String     @unique
+  phone               String     @unique
+  passwordHash        String
+  fullName            String
+  role                UserRole   @default(CUSTOMER)
+  status              UserStatus @default(PENDING_VERIFICATION)
+  kycStatus           KycStatus  @default(NOT_SUBMITTED)
+  failedLoginAttempts Int        @default(0)
+  lockedUntil         DateTime?
+  createdAt           DateTime   @default(now())
+  updatedAt           DateTime   @updatedAt
+
+  wallet        GoldWallet?
+  kyc           KycRecord?
+  otpCodes      OtpCode[]
+  refreshTokens RefreshToken[]
+  bankAccounts  BankAccount[]
+  quotes        GoldQuote[]
+  buyOrders     BuyOrder[]
+  sellOrders    SellOrder[]
+  withdrawals   Withdrawal[]
+  transactions  GoldTransaction[]
+  redemptions   PhysicalGoldRequest[]
+  kycDocuments  KycDocument[]
+
+  @@map("users")
+}
+
+model OtpCode {
+  id         String    @id @default(uuid())
+  userId     String
+  codeHash   String
+  /// VERIFY = account verification, RESET = password reset. A code only works for its own purpose.
+  purpose    String    @default("VERIFY")
+  attempts   Int       @default(0)
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("otp_codes")
+}
+
+model RefreshToken {
+  id           String    @id @default(uuid())
+  userId       String
+  tokenHash    String    @unique
+  familyId     String
+  expiresAt    DateTime
+  revokedAt    DateTime?
+  replacedById String?
+  userAgent    String?
+  ip           String?
+  createdAt    DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([familyId])
+  @@map("refresh_tokens")
+}
+
+model KycRecord {
+  id              String    @id @default(uuid())
+  userId          String    @unique
+  fullName        String
+  dateOfBirth     String
+  idType          String
+  idNumber        String
+  status          KycStatus @default(PENDING)
+  rejectionReason String?
+  submittedAt     DateTime  @default(now())
+  reviewedAt      DateTime?
+  reviewedById    String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("kyc_records")
+}
+
+/// Identity photos. The file itself lives in file storage (never in the database); only metadata is here.
+model KycDocument {
+  id          String   @id @default(uuid())
+  userId      String
+  /// ID_FRONT | ID_BACK | SELFIE
+  type        String
+  /// Decided by inspecting the file's bytes, never trusted from the client.
+  contentType String
+  sizeBytes   Int
+  sha256      String
+  storageKey  String
+  createdAt   DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, type])
+  @@map("kyc_documents")
+}
+
+model BankAccount {
+  id            String   @id @default(uuid())
+  userId        String
+  bankName      String
+  accountName   String
+  accountNumber String
+  isActive      Boolean  @default(true)
+  createdAt     DateTime @default(now())
+
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  withdrawals Withdrawal[]
+
+  @@index([userId])
+  @@map("bank_accounts")
+}
+
+// ───────────────────────── Configuration & pricing ─────────────────────────
+
+model SystemSetting {
+  key         String   @id
+  value       String
+  updatedById String?
+  updatedAt   DateTime @updatedAt
+
+  @@map("system_settings")
+}
+
+/// One row per published FENEGOSIDA daily rate (24K fine gold). Append-only history.
+model GoldRate {
+  id             String   @id @default(uuid())
+  perTolaPaisa   BigInt
+  perGramUnits   BigInt
+  tolaGramsUnits BigInt
+  purity         String   @default("24K")
+  source         String
+  effectiveFrom  DateTime
+  publishedById  String?
+  createdAt      DateTime @default(now())
+
+  quotes GoldQuote[]
+
+  @@index([effectiveFrom])
+  @@map("gold_rates")
+}
+
+/// A time-limited, price-locked quote. Amounts are fixed at creation time.
+model GoldQuote {
+  id                String    @id @default(uuid())
+  userId            String
+  side              QuoteSide
+  mode              QuoteMode
+  rateId            String
+  pricePerGramUnits BigInt
+  feePpm            BigInt
+  goldUnits         BigInt
+  /// BUY: gold value (total minus fee). SELL: gross sale value.
+  grossPaisa        BigInt
+  feePaisa          BigInt
+  /// BUY: total payable. SELL: net payout.
+  totalPaisa        BigInt
+  expiresAt         DateTime
+  usedAt            DateTime?
+  createdAt         DateTime  @default(now())
+
+  user      User       @relation(fields: [userId], references: [id])
+  rate      GoldRate   @relation(fields: [rateId], references: [id])
+  buyOrder  BuyOrder?
+  sellOrder SellOrder?
+
+  @@index([userId, createdAt])
+  @@map("gold_quotes")
+}
+
+// ───────────────────────── Orders & payments ─────────────────────────
+
+model BuyOrder {
+  id                String         @id @default(uuid())
+  userId            String
+  quoteId           String         @unique
+  idempotencyKey    String
+  status            BuyOrderStatus @default(PENDING_PAYMENT)
+  goldUnits         BigInt
+  totalPaisa        BigInt
+  feePaisa          BigInt
+  goldValuePaisa    BigInt
+  pricePerGramUnits BigInt
+  expiresAt         DateTime
+  completedAt       DateTime?
+  journalId         String?
+  createdAt         DateTime       @default(now())
+
+  user    User          @relation(fields: [userId], references: [id])
+  quote   GoldQuote     @relation(fields: [quoteId], references: [id])
+  payment PaymentOrder?
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, createdAt])
+  @@map("buy_orders")
+}
+
+model PaymentOrder {
+  id           String        @id @default(uuid())
+  buyOrderId   String        @unique
+  provider     String
+  providerRef  String        @unique
+  amountPaisa  BigInt
+  status       PaymentStatus @default(PENDING)
+  expiresAt    DateTime
+  paidAt       DateTime?
+  createdAt    DateTime      @default(now())
+
+  buyOrder BuyOrder @relation(fields: [buyOrderId], references: [id])
+
+  @@map("payment_orders")
+}
+
+/// Every webhook ever received. The unique key gives duplicate-callback protection.
+model PaymentWebhookEvent {
+  id             String   @id @default(uuid())
+  provider       String
+  eventId        String
+  providerRef    String
+  signatureValid Boolean
+  outcome        String
+  payload        Json
+  receivedAt     DateTime @default(now())
+
+  @@unique([provider, eventId])
+  @@map("payment_webhook_events")
+}
+
+model SellOrder {
+  id                String   @id @default(uuid())
+  userId            String
+  quoteId           String   @unique
+  idempotencyKey    String
+  goldUnits         BigInt
+  grossPaisa        BigInt
+  feePaisa          BigInt
+  payoutPaisa       BigInt
+  pricePerGramUnits BigInt
+  journalId         String?
+  createdAt         DateTime @default(now())
+
+  user       User        @relation(fields: [userId], references: [id])
+  quote      GoldQuote   @relation(fields: [quoteId], references: [id])
+  withdrawal Withdrawal?
+
+  @@unique([userId, idempotencyKey])
+  @@index([userId, createdAt])
+  @@map("sell_orders")
+}
+
+model Withdrawal {
+  id            String           @id @default(uuid())
+  userId        String
+  sellOrderId   String           @unique
+  bankAccountId String
+  amountPaisa   BigInt
+  status        WithdrawalStatus @default(PENDING)
+  reference     String?
+  paidAt        DateTime?
+  paidById      String?
+  journalId     String?
+  createdAt     DateTime         @default(now())
+
+  user        User        @relation(fields: [userId], references: [id])
+  sellOrder   SellOrder   @relation(fields: [sellOrderId], references: [id])
+  bankAccount BankAccount @relation(fields: [bankAccountId], references: [id])
+
+  @@index([status, createdAt])
+  @@map("withdrawals")
+}
+
+// ───────────────────────── Wallet & history ─────────────────────────
+
+/// Fast PROJECTION of the customer's gold. The ledger is the source of truth;
+/// reconciliation compares the two.
+model GoldWallet {
+  id              String   @id @default(uuid())
+  userId          String   @unique
+  /// Gold the customer can sell or redeem right now.
+  availableUnits  BigInt   @default(0)
+  /// Gold held back for open physical-gold requests (still owned, not sellable).
+  reservedUnits   BigInt   @default(0)
+  /// Gold acquisition cost excluding purchase fees.
+  costBasisPaisa  BigInt   @default(0)
+  /// Remaining purchase fees allocated to the gold currently held.
+  feesBasisPaisa  BigInt   @default(0)
+  updatedAt       DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@map("gold_wallets")
+}
+
+model GoldTransaction {
+  id                String          @id @default(uuid())
+  userId            String
+  type              TransactionType
+  goldUnits         BigInt
+  /// BUY: total paid. SELL: net payout.
+  nprPaisa          BigInt
+  feePaisa          BigInt
+  pricePerGramUnits BigInt
+  buyOrderId        String?
+  sellOrderId       String?
+  journalId         String
+  createdAt         DateTime        @default(now())
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId, createdAt])
+  @@index([type, createdAt])
+  @@map("gold_transactions")
+}
+
+/// A customer's request to receive physical gold. Gold is reserved on request and only
+/// debited from the ledger when an admin marks the request COMPLETED.
+model PhysicalGoldRequest {
+  id             String           @id @default(uuid())
+  userId         String
+  idempotencyKey String
+  goldUnits      BigInt
+  method         RedemptionMethod
+  /// Pickup point / city for PICKUP, full address for DELIVERY.
+  location       String
+  contactPhone   String
+  note           String?
+  status         RedemptionStatus @default(PENDING)
+  adminNote      String?
+  handledById    String?
+  handledAt      DateTime?
+  completedAt    DateTime?
+  journalId      String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  user User @relation(fields: [userId], references: [id])
+  inventoryMovement PhysicalGoldInventoryMovement?
+
+  @@unique([userId, idempotencyKey])
+  @@index([status, createdAt])
+  @@index([userId, createdAt])
+  @@map("physical_gold_requests")
+}
+
+// ───────────────────────── Double-entry ledger ─────────────────────────
+
+model LedgerAccount {
+  id        String            @id @default(uuid())
+  code      String            @unique
+  name      String
+  type      LedgerAccountType
+  currency  LedgerCurrency
+  userId    String?
+  createdAt DateTime          @default(now())
+
+  entries LedgerEntry[]
+
+  @@index([userId])
+  @@map("ledger_accounts")
+}
+
+/// Immutable once posted (enforced by database triggers, see prisma/sql).
+model LedgerJournal {
+  id               String   @id @default(uuid())
+  type             String
+  referenceType    String
+  referenceId      String
+  idempotencyKey   String   @unique
+  description      String
+  reversesJournalId String?
+  createdAt        DateTime @default(now())
+
+  entries LedgerEntry[]
+
+  @@index([referenceType, referenceId])
+  @@map("ledger_journals")
+}
+
+model LedgerEntry {
+  id        String          @id @default(uuid())
+  journalId String
+  accountId String
+  currency  LedgerCurrency
+  direction LedgerDirection
+  amount    BigInt
+  createdAt DateTime        @default(now())
+
+  journal LedgerJournal @relation(fields: [journalId], references: [id])
+  account LedgerAccount @relation(fields: [accountId], references: [id])
+
+  @@index([journalId])
+  @@index([accountId])
+  @@map("ledger_entries")
+}
+
+// ───────────────────────── Audit ─────────────────────────
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  actorId    String?
+  action     String
+  entityType String
+  entityId   String?
+  metadata   Json?
+  ip         String?
+  createdAt  DateTime @default(now())
+
+  @@index([actorId, createdAt])
+  @@index([entityType, entityId])
+  @@map("audit_logs")
+}
+
+// ───────────────────────── Physical inventory ─────────────────────────
+
+enum InventoryMovementType {
+  OWNER_INITIAL_CAPITAL
+  OWNER_REPLENISHMENT
+  PHYSICAL_REDEMPTION_OUT
+  INVENTORY_AUDIT_ADJUST
+}
+
+enum InventoryDirection {
+  IN
+  OUT
+}
+
+model PhysicalGoldInventoryMovement {
+  id            String                @id @default(uuid())
+  type          InventoryMovementType
+  direction     InventoryDirection
+  goldUnits     BigInt
+  purity        String                @default("24K")
+  barRef        String?
+  vaultLocation String                @default("PRIMARY_VAULT")
+  referenceId   String?
+  redemptionId  String?               @unique
+  notes         String
+  actorId       String
+  createdAt     DateTime              @default(now())
+
+  redemption PhysicalGoldRequest? @relation(fields: [redemptionId], references: [id], onDelete: Restrict)
+
+  @@index([type, createdAt])
+  @@index([direction, createdAt])
+  @@map("physical_gold_inventory_movements")
+}
